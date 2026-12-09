@@ -21758,26 +21758,26 @@ _emscripten_glShaderBinary.sig = "vipipi";
 ) => {
 	var source = GL.getSource(shader, count, string, length);
 	if (
-		source.includes("label:vs-file eyes_") ||
-		source.includes("label:ps-file eyes_") ||
-		source.includes("label:vs-file eyeglint_") ||
-		source.includes("label:ps-file eyeglint_")
+		/label:(vs|ps)-file (eyes_|eyeglint_|eye_refract|eyes_flashlight)/.test(
+			source,
+		)
 	) {
-		GL._eyeShaderLogMask ||= 0;
-		var shaderType = GLctx.getShaderParameter(GL.shaders[shader], 35663);
-		var shaderBit = shaderType == 35633 ? 1 : shaderType == 35632 ? 2 : 4;
-		if (!(GL._eyeShaderLogMask & shaderBit)) {
-			GL._eyeShaderLogMask |= shaderBit;
-			console.log(
-				"EYE_GLSL_BEGIN type=" +
-					shaderType +
-					" shader=" +
-					shader +
-					"\n" +
-					source +
-					"\nEYE_GLSL_END",
-			);
-		}
+		// 1. Add missing GLSL ES 3.00 sampler precision qualifiers after float precision
+		source = source.replace(
+			/(precision\s+highp\s+float\s*;)/,
+			"$1\nprecision highp sampler2DShadow;\nprecision highp samplerCube;\nprecision highp sampler3D;\nprecision highp sampler2DArray;",
+		);
+
+		// 2. Strip mismatched centroid qualifiers between vertex and fragment stages
+		source = source.replace(/\bcentroid\s+(in|out)\b/g, "$1");
+
+		// 3. Upgrade any legacy desktop GL texture/shadow calls to GLSL ES 3.00
+		source = source
+			.replace(/\bshadow2DProj\s*\(/g, "textureProj(")
+			.replace(/\bshadow2D\s*\(/g, "texture(")
+			.replace(/\btexture2DProj\s*\(/g, "textureProj(")
+			.replace(/\btexture2D\s*\(/g, "texture(")
+			.replace(/\btextureCube\s*\(/g, "texture(");
 	}
 	GLctx.shaderSource(GL.shaders[shader], source);
 };
