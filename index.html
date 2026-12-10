@@ -327,8 +327,11 @@
         <div class="btn-row">
           <button id="btn-resume" class="btn-terminal btn-secondary" type="button" hidden>USE LAST FOLDER</button>
           <button id="btn-pick" class="btn-terminal btn-secondary" type="button">SELECT HALF-LIFE 2 FOLDER</button>
+          <button id="btn-pick-files" class="btn-terminal btn-secondary" type="button">SELECT GAME FILES</button>
         </div>
+        <p class="byo-note" id="byo-platform-hint" hidden></p>
         <input id="input-folder" type="file" webkitdirectory directory multiple hidden>
+        <input id="input-files" type="file" multiple accept=".vpk,.txt" hidden>
 
         <button id="btn-start" class="btn-terminal" onclick="startApp()" disabled>START ENGINE</button>
 
@@ -561,6 +564,34 @@
         }
       }
 
+      const btnPickFiles = document.getElementById('btn-pick-files');
+      const inputFiles = document.getElementById('input-files');
+      const platformHint = document.getElementById('byo-platform-hint');
+
+      if (HL2GameFiles.isAndroid) {
+        btnPick.hidden = true;
+        platformHint.hidden = false;
+        platformHint.textContent =
+          'Android: copy your Half-Life 2 install to the device, then tap SELECT GAME FILES and pick every ' +
+          '.vpk file from the "hl2" and "platform" folders (hl2_*.vpk, platform_*.vpk) plus hl2/gameinfo.txt.';
+      } else if (!HL2GameFiles.supportsDirectoryPicker && !HL2GameFiles.supportsFolderInput) {
+        btnPick.hidden = true;
+      } else {
+        btnPickFiles.hidden = !HL2GameFiles.isChromeOS;
+        if (HL2GameFiles.isChromeOS) {
+          platformHint.hidden = false;
+          platformHint.textContent =
+            'ChromeOS: if your install lives in the Linux files or Play Files area, folder selection works directly. ' +
+            'If it does not, use SELECT GAME FILES and pick the .vpk files.';
+        }
+      }
+
+      function mountFileList(fileList) {
+        if (fileList.length) {
+          mountEntries(() => Promise.resolve(HL2GameFiles.collectFromFileList(fileList)));
+        }
+      }
+
       btnPick.addEventListener('click', async () => {
         if (!HL2GameFiles.supportsDirectoryPicker) {
           inputFolder.click();
@@ -570,18 +601,18 @@
         try {
           handle = await window.showDirectoryPicker({ id: 'hl2-install', mode: 'read' });
         } catch (err) {
-          if (err.name !== 'AbortError') logLine('ERROR', err.message, true);
+          if (err.name === 'AbortError') return;
+          logLine('WARN', 'Folder access API unavailable here, using standard folder picker');
+          inputFolder.click();
           return;
         }
         const ok = await mountEntries(() => HL2GameFiles.collectFromHandle(handle, (m) => logLine('SCAN', m)));
         if (ok) HL2GameFiles.savedHandle.save(handle);
       });
 
-      inputFolder.addEventListener('change', () => {
-        if (inputFolder.files.length) {
-          mountEntries(() => Promise.resolve(HL2GameFiles.collectFromFileList(inputFolder.files)));
-        }
-      });
+      btnPickFiles.addEventListener('click', () => inputFiles.click());
+      inputFolder.addEventListener('change', () => mountFileList(inputFolder.files));
+      inputFiles.addEventListener('change', () => mountFileList(inputFiles.files));
 
       btnResume.addEventListener('click', async () => {
         const handle = await HL2GameFiles.savedHandle.load();

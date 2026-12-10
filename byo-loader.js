@@ -179,12 +179,36 @@
     return entries;
   }
 
+  // Android's file picker returns bare file names with no folder structure, so
+  // place known Half-Life 2 files back into the folder the engine expects.
+  function inferFlatPath(name) {
+    const lower = name.toLowerCase();
+    if (/^platform_[a-z0-9_]*\.vpk$/.test(lower)) return 'platform/' + name;
+    if (/^hl2_[a-z0-9_]*\.vpk$/.test(lower) || lower === 'gameinfo.txt') return 'hl2/' + name;
+    return 'hl2/' + name;
+  }
+
   function collectFromFileList(fileList) {
     return Array.from(fileList, (file) => ({
-      path: file.webkitRelativePath || file.name,
+      path: file.webkitRelativePath || inferFlatPath(file.name),
       getFile: () => Promise.resolve(file),
     }));
   }
+
+  function isCrossOriginFrame() {
+    if (window.self === window.top) return false;
+    try {
+      return !window.top.location.href;
+    } catch {
+      return true;
+    }
+  }
+
+  const isAndroid = /Android/i.test(navigator.userAgent);
+  const isChromeOS = /CrOS/.test(navigator.userAgent);
+  const inFrame = isCrossOriginFrame();
+  const input = document.createElement('input');
+  const supportsFolderInput = 'webkitdirectory' in input && !isAndroid;
 
   function openHandleDb() {
     return new Promise((resolve, reject) => {
@@ -260,6 +284,10 @@
     savedHandle,
     buildPack,
     fallbackPathsForMap,
-    supportsDirectoryPicker: typeof window.showDirectoryPicker === 'function',
+    supportsDirectoryPicker: typeof window.showDirectoryPicker === 'function' && !inFrame && !isAndroid,
+    supportsFolderInput,
+    isAndroid,
+    isChromeOS,
+    inFrame,
   };
 })();
