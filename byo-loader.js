@@ -1,0 +1,265 @@
+// Bring-your-own game files: reads the player's local Half-Life 2 install
+// (loose files + VPK archives) and serves it to the engine in the same packed
+// format the DataLoader in index.js expects from chunks/<map>.data.
+(function () {
+  'use strict';
+
+  const VPK_SIGNATURE = 0x55aa1234;
+  const VPK_IN_DIR_ARCHIVE = 0x7fff;
+  const VPK_PRIORITY = ['sound_vo', 'english', 'pak', 'textures', 'sound_misc', 'misc'];
+  const HANDLE_DB = 'hl2-byo';
+  const HANDLE_STORE = 'handles';
+  const HANDLE_KEY = 'install-root';
+
+  function vpkPriority(name) {
+    const i = VPK_PRIORITY.findIndex((tag) => name.includes(tag));
+    return i === -1 ? VPK_PRIORITY.length : i;
+  }
+
+  class GameFiles {
+    constructor() {
+      this.loose = new Map();
+      this.vpkEntries = new Map();
+      this.vpkCount = 0;
+    }
+
+    get looseCount() {
+      return this.loose.size;
+    }
+
+    async index(entries, onStatus) {
+      const root = findInstallRoot(entries.map((e) => e.path));
+      if (root === null) throw new InstallNotFoundError(entries.length === 0);
+
+      for (const entry of entries) {
+        const lower = entry.path.toLowerCase();
+        if (!lower.startsWith(root)) continue;
+        const rel = lower.slice(root.length);
+        if (!rel.startsWith('hl2/') && !rel.startsWith('platform/')) continue;
+        this.loose.set(rel, entry.getFile);
+      }
+
+      const dirVpks = [...this.loose.keys()]
+        .filter((k) => k.endsWith('_dir.vpk') && k.split('/').length === 2)
+        .sort((a, b) => vpkPriority(a) - vpkPriority(b));
+
+      for (const key of dirVpks) {
+        onStatus?.(`Indexing ${key}`);
+        await this.indexVpk(key);
+        this.vpkCount++;
+      }
+    }
+
+    async indexVpk(dirKey) {
+      const file = await this.loose.get(dirKey)();
+      const buf = await file.arrayBuffer();
+      const dv = new DataView(buf);
+      if (dv.getUint32(0, true) !== VPK_SIGNATURE) return;
+
+      const version = dv.getUint32(4, true);
+      const treeSize = dv.getUint32(8, true);
+      const headerSize = version === 2 ? 28 : 12;
+      const folder = dirKey.slice(0, dirKey.indexOf('/') + 1);
+      const archiveBase = dirKey.slice(0, -'_dir.vpk'.length);
+      const bytes = new Uint8Array(buf);
+      const decoder = new TextDecoder();
+      let pos = headerSize;
+
+      const readString = () => {
+        const start = pos;
+        while (bytes[pos] !== 0) pos++;
+        const s = decoder.decode(bytes.subarray(start, pos));
+        pos++;
+        return s;
+      };
+
+      for (;;) {
+        const ext = readString();
+        if (!ext) break;
+        for (;;) {
+          const dir = readString();
+          if (!dir) break;
+          for (;;) {
+            const name = readString();
+            if (!name) break;
+            const preloadBytes = dv.getUint16(pos + 4, true);
+            const archiveIndex = dv.getUint16(pos + 6, true);
+            const offset = dv.getUint32(pos + 8, true);
+            const length = dv.getUint32(pos + 12, true);
+            pos += 18;
+            const preload = preloadBytes ? bytes.slice(pos, pos + preloadBytes) : null;
+            pos += preloadBytes;
+
+            const path =
+              folder +
+              (dir === ' ' ? '' : dir + '/') +
+              name +
+              (ext === ' ' ? '' : '.' + ext);
+            const key = path.toLowerCase();
+            if (this.vpkEntries.has(key)) continue;
+
+            const archiveKey =
+              archiveIndex === VPK_IN_DIR_ARCHIVE
+                ? dirKey
+                : `${archiveBase}_${String(archiveIndex).padStart(3, '0')}.vpk`;
+            const base = archiveIndex === VPK_IN_DIR_ARCHIVE ? headerSize + treeSize : 0;
+            this.vpkEntries.set(key, { archiveKey, offset: base + offset, length, preload });
+          }
+        }
+      }
+    }
+
+    has(key) {
+      return this.vpkEntries.has(key) || this.loose.has(key);
+    }
+
+    async read(key) {
+      const entry = this.vpkEntries.get(key);
+      if (entry) {
+        const preloadLen = entry.preload ? entry.preload.length : 0;
+        if (entry.length === 0) return entry.preload || new Uint8Array(0);
+        const getArchive = this.loose.get(entry.archiveKey);
+        if (!getArchive) return null;
+        const archive = await getArchive();
+        const body = new Uint8Array(
+          await archive.slice(entry.offset, entry.offset + entry.length).arrayBuffer(),
+        );
+        if (!preloadLen) return body;
+        const out = new Uint8Array(preloadLen + body.length);
+        out.set(entry.preload, 0);
+        out.set(body, preloadLen);
+        return out;
+      }
+      const getLoose = this.loose.get(key);
+      if (!getLoose) return null;
+      return new Uint8Array(await (await getLoose()).arrayBuffer());
+    }
+  }
+
+  class InstallNotFoundError extends Error {
+    constructor(empty) {
+      super(
+        empty
+          ? 'The selected folder is empty.'
+          : 'Could not find a Half-Life 2 install here. Select the "Half-Life 2" folder that contains the "hl2" and "platform" folders.',
+      );
+      this.name = 'InstallNotFoundError';
+    }
+  }
+
+  function findInstallRoot(paths) {
+    const marker = /^(.*?)hl2\/(gameinfo\.txt|hl2_[a-z0-9_]*_dir\.vpk)$/;
+    let best = null;
+    for (const p of paths) {
+      const m = marker.exec(p.toLowerCase());
+      if (m && (best === null || m[1].length < best.length)) best = m[1];
+    }
+    return best;
+  }
+
+  async function collectFromHandle(rootHandle, onStatus) {
+    const entries = [];
+    async function walk(handle, prefix) {
+      for await (const child of handle.values()) {
+        const path = prefix + child.name;
+        if (child.kind === 'file') {
+          entries.push({ path, getFile: () => child.getFile() });
+        } else {
+          await walk(child, path + '/');
+        }
+      }
+    }
+    for await (const child of rootHandle.values()) {
+      if (child.kind !== 'directory') continue;
+      const lower = child.name.toLowerCase();
+      if (lower !== 'hl2' && lower !== 'platform') continue;
+      onStatus?.(`Scanning ${child.name}/`);
+      await walk(child, child.name + '/');
+    }
+    return entries;
+  }
+
+  function collectFromFileList(fileList) {
+    return Array.from(fileList, (file) => ({
+      path: file.webkitRelativePath || file.name,
+      getFile: () => Promise.resolve(file),
+    }));
+  }
+
+  function openHandleDb() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open(HANDLE_DB, 1);
+      req.onupgradeneeded = () => req.result.createObjectStore(HANDLE_STORE);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function handleStore(mode, fn) {
+    const db = await openHandleDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(HANDLE_STORE, mode);
+      const req = fn(tx.objectStore(HANDLE_STORE));
+      tx.oncomplete = () => resolve(req && req.result);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  const savedHandle = {
+    load: () => handleStore('readonly', (s) => s.get(HANDLE_KEY)).catch(() => null),
+    save: (h) => handleStore('readwrite', (s) => s.put(h, HANDLE_KEY)).catch(() => {}),
+    clear: () => handleStore('readwrite', (s) => s.delete(HANDLE_KEY)).catch(() => {}),
+  };
+
+  async function buildPack(gameFiles, paths, onProgress) {
+    const encoder = new TextEncoder();
+    const parts = new Array(paths.length);
+    const missing = [];
+    let done = 0;
+    let cursor = 0;
+
+    async function worker() {
+      while (cursor < paths.length) {
+        const i = cursor++;
+        const path = paths[i];
+        const data = await gameFiles.read(path.slice(1).toLowerCase()).catch(() => null);
+        if (data) parts[i] = { pathBytes: encoder.encode(path), data };
+        else missing.push(path);
+        onProgress?.(++done, paths.length, path);
+      }
+    }
+    await Promise.all(Array.from({ length: 12 }, worker));
+
+    let total = 0;
+    for (const p of parts) if (p) total += 8 + p.pathBytes.length + p.data.length;
+    const out = new Uint8Array(total);
+    const dv = new DataView(out.buffer);
+    let offset = 0;
+    for (const p of parts) {
+      if (!p) continue;
+      dv.setInt32(offset, p.pathBytes.length, true);
+      dv.setInt32(offset + 4, p.data.length, true);
+      out.set(p.pathBytes, offset + 8);
+      out.set(p.data, offset + 8 + p.pathBytes.length);
+      offset += 8 + p.pathBytes.length + p.data.length;
+    }
+    return { buffer: out.buffer, missing };
+  }
+
+  function fallbackPathsForMap(gameFiles, mapName) {
+    return [`/hl2/maps/${mapName}.bsp`, `/hl2/maps/graphs/${mapName}.ain`].filter((p) =>
+      gameFiles.has(p.slice(1).toLowerCase()),
+    );
+  }
+
+  window.HL2GameFiles = {
+    GameFiles,
+    InstallNotFoundError,
+    collectFromHandle,
+    collectFromFileList,
+    savedHandle,
+    buildPack,
+    fallbackPathsForMap,
+    supportsDirectoryPicker: typeof window.showDirectoryPicker === 'function',
+  };
+})();

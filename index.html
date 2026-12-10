@@ -6,6 +6,7 @@
     <title>Half-Life 2 - Port</title>
 
     <script src="coi-serviceworker.js"></script>
+    <script src="byo-loader.js"></script>
 
     <style>
       * {
@@ -173,6 +174,42 @@
         cursor: not-allowed;
       }
 
+      .byo-note {
+        margin-top: 1rem;
+        font-size: 0.78rem;
+        line-height: 1.6;
+        color: #a39a91;
+      }
+
+      .byo-note code {
+        color: #ffa200;
+      }
+
+      .log-console .log-entry.err span {
+        color: #e63946;
+      }
+
+      .btn-row {
+        display: flex;
+        gap: 0.6rem;
+        margin-bottom: 0.6rem;
+      }
+
+      .btn-secondary {
+        background: transparent;
+        color: #ff7b00;
+        font-size: 0.74rem;
+        padding: 0.8rem;
+      }
+
+      .btn-secondary:hover:not(:disabled) {
+        color: #120e0a;
+      }
+
+      .btn-terminal[hidden] {
+        display: none;
+      }
+
       #progress-box {
         display: none;
         margin-top: 1.4rem;
@@ -277,13 +314,23 @@
           <div class="brand-sub">SRC-V1.0</div>
         </div>
 
-        <div class="log-console">
-          <div class="log-entry">> <span>MOUNT</span>: HL2 VPK REPOSITORIES DETECTED</div>
-          <div class="log-entry">> <span>CHUNK_SYS</span>: SUB-50MB SPLIT PIPELINE READY</div>
-          <div class="log-entry">> <span>POINT_INSERTION</span>: D1_TRAINSTATION_01.BSP</div>
+        <p class="byo-note">
+          No game content is hosted here. Select your own legally owned Half-Life 2
+          install folder (Steam: <code>steamapps/common/Half-Life 2</code>). Files are read
+          locally in your browser and never uploaded.
+        </p>
+
+        <div class="log-console" id="byo-log" aria-live="polite">
+          <div class="log-entry">> <span>MOUNT</span>: AWAITING LOCAL GAME FILES</div>
         </div>
 
-        <button id="btn-start" class="btn-terminal" onclick="startApp()">START ENGINE</button>
+        <div class="btn-row">
+          <button id="btn-resume" class="btn-terminal btn-secondary" type="button" hidden>USE LAST FOLDER</button>
+          <button id="btn-pick" class="btn-terminal btn-secondary" type="button">SELECT HALF-LIFE 2 FOLDER</button>
+        </div>
+        <input id="input-folder" type="file" webkitdirectory directory multiple hidden>
+
+        <button id="btn-start" class="btn-terminal" onclick="startApp()" disabled>START ENGINE</button>
 
         <div id="progress-box">
           <div class="meter-labels">
@@ -294,7 +341,7 @@
             <div id="bar-fill" class="meter-fill"></div>
           </div>
           <div class="meter-sub">
-            <span id="txt-file">Initializing chunk pipeline...</span>
+            <span id="txt-file">Preparing local game files...</span>
             <span id="txt-bytes">0 MB / 420 MB</span>
           </div>
         </div>
@@ -361,21 +408,8 @@
       window.statusElement = document.createElement('div');
       window.progressElement = document.createElement('progress');
 
-      const SPLIT_FILES = {
-        'background01.data': 5,
-        'd1_canals_01.data': 2,
-        'd1_canals_01a.data': 2,
-        'd1_canals_07.data': 2,
-        'd1_canals_11.data': 2,
-        'd1_eli_01.data': 2,
-        'd1_trainstation_01.data': 3,
-        'd1_trainstation_02.data': 2,
-        'd1_trainstation_03.data': 2,
-        'd1_trainstation_04.data': 2,
-        'd1_trainstation_05.data': 5,
-        'd2_coast_03.data': 2,
-        'd2_coast_09.data': 2
-      };
+      let g_gameFiles = null;
+      let g_manifest = null;
 
       const canvasElement = document.getElementById('canvas');
       const launcherUi = document.getElementById('launcher-ui');
@@ -472,61 +506,127 @@
         }
       });
 
-      async function fetchPart(baseName, partIdx) {
-        const pad4 = String(partIdx).padStart(4, '0');
-        const paths = [
-          `chunks/${baseName}.part${pad4}`,
-          `${baseName}.part${pad4}`
-        ];
+      const byoLog = document.getElementById('byo-log');
+      const btnPick = document.getElementById('btn-pick');
+      const btnResume = document.getElementById('btn-resume');
+      const inputFolder = document.getElementById('input-folder');
 
-        for (const p of paths) {
-          try {
-            const res = await origFetch(p);
-            if (res.ok) {
-              const buf = await res.arrayBuffer();
-              updateUI(undefined, `${baseName} (.part${pad4})`, buf.byteLength);
-              return buf;
+      function logLine(tag, text, isError) {
+        const line = document.createElement('div');
+        line.className = 'log-entry' + (isError ? ' err' : '');
+        const label = document.createElement('span');
+        label.textContent = tag;
+        line.append('> ', label, ': ' + text);
+        byoLog.append(line);
+        while (byoLog.children.length > 4) byoLog.firstChild.remove();
+      }
+
+      async function loadManifest() {
+        if (!g_manifest) {
+          const res = await origFetch('content-manifest.json');
+          if (!res.ok) throw new Error('Missing content-manifest.json');
+          g_manifest = (await res.json()).maps;
+        }
+        return g_manifest;
+      }
+
+      async function mountEntries(collectEntries) {
+        btnPick.disabled = true;
+        btnResume.disabled = true;
+        btnStart.disabled = true;
+        try {
+          logLine('SCAN', 'Reading folder...');
+          const entries = await collectEntries();
+          const files = new HL2GameFiles.GameFiles();
+          await files.index(entries, (msg) => logLine('INDEX', msg));
+          const manifest = await loadManifest();
+
+          const probe = manifest['d1_trainstation_01'] || [];
+          const found = probe.filter((p) => files.has(p.slice(1).toLowerCase())).length;
+          if (probe.length && found / probe.length < 0.5) {
+            throw new Error(`Only ${found}/${probe.length} required files found. Is this a complete, up-to-date install?`);
+          }
+
+          g_gameFiles = files;
+          logLine('MOUNT', `${files.vpkCount} VPK archives, ${files.looseCount} files indexed`);
+          logLine('READY', 'Game files mounted locally');
+          btnStart.disabled = false;
+          return true;
+        } catch (err) {
+          logLine('ERROR', err.message || String(err), true);
+          return false;
+        } finally {
+          btnPick.disabled = false;
+          btnResume.disabled = false;
+        }
+      }
+
+      btnPick.addEventListener('click', async () => {
+        if (!HL2GameFiles.supportsDirectoryPicker) {
+          inputFolder.click();
+          return;
+        }
+        let handle;
+        try {
+          handle = await window.showDirectoryPicker({ id: 'hl2-install', mode: 'read' });
+        } catch (err) {
+          if (err.name !== 'AbortError') logLine('ERROR', err.message, true);
+          return;
+        }
+        const ok = await mountEntries(() => HL2GameFiles.collectFromHandle(handle, (m) => logLine('SCAN', m)));
+        if (ok) HL2GameFiles.savedHandle.save(handle);
+      });
+
+      inputFolder.addEventListener('change', () => {
+        if (inputFolder.files.length) {
+          mountEntries(() => Promise.resolve(HL2GameFiles.collectFromFileList(inputFolder.files)));
+        }
+      });
+
+      btnResume.addEventListener('click', async () => {
+        const handle = await HL2GameFiles.savedHandle.load();
+        if (!handle) {
+          btnResume.hidden = true;
+          return;
+        }
+        const perm = await handle.requestPermission({ mode: 'read' });
+        if (perm !== 'granted') {
+          logLine('ERROR', 'Permission to read the saved folder was denied', true);
+          return;
+        }
+        mountEntries(() => HL2GameFiles.collectFromHandle(handle, (m) => logLine('SCAN', m)));
+      });
+
+      if (HL2GameFiles.supportsDirectoryPicker) {
+        HL2GameFiles.savedHandle.load().then((handle) => {
+          if (handle) {
+            btnResume.hidden = false;
+            btnResume.textContent = `USE "${handle.name.toUpperCase()}"`;
+          }
+        });
+      }
+
+      const g_packCache = {};
+      function packForMap(mapName) {
+        if (!g_packCache[mapName]) {
+          g_packCache[mapName] = (async () => {
+            const manifest = await loadManifest();
+            const paths = manifest[mapName] ? manifest[mapName].map((e) => e[0]) : HL2GameFiles.fallbackPathsForMap(g_gameFiles, mapName);
+            const { buffer, missing } = await HL2GameFiles.buildPack(g_gameFiles, paths, (done, total, path) => {
+              if (!g_engineInitialized) {
+                txtStatus.textContent = 'READING LOCAL FILES';
+                txtFile.textContent = `${mapName}: ${done}/${total}`;
+              }
+            });
+            if (!g_engineInitialized) updateUI(undefined, undefined, buffer.byteLength);
+            if (missing.length) {
+              console.warn(`[hl2-byo] ${mapName}: ${missing.length} file(s) not found in your install`, missing);
             }
-          } catch(e) {}
+            return buffer;
+          })();
+          g_packCache[mapName].catch(() => delete g_packCache[mapName]);
         }
-        throw new Error(`Failed to locate chunk: ${baseName}.part${pad4}`);
-      }
-
-      const g_chunkAssembly = {};
-      async function assembleSplit(splitInfo) {
-        const { baseName, totalParts } = splitInfo;
-        if (g_chunkAssembly[baseName]) return g_chunkAssembly[baseName];
-
-        g_chunkAssembly[baseName] = (async () => {
-          const buffers = [];
-          let totalLen = 0;
-          for (let i = 1; i <= totalParts; i++) {
-            updateUI('ASSEMBLING', `${baseName} (${i}/${totalParts})`);
-            const b = await fetchPart(baseName, i);
-            buffers.push(b);
-            totalLen += b.byteLength;
-          }
-
-          const combined = new Uint8Array(totalLen);
-          let offset = 0;
-          for (let i = 0; i < buffers.length; i++) {
-            combined.set(new Uint8Array(buffers[i]), offset);
-            offset += buffers[i].byteLength;
-            buffers[i] = null;
-          }
-          buffers.length = 0;
-          return combined.buffer;
-        })();
-
-        return g_chunkAssembly[baseName];
-      }
-
-      function getSplitTarget(url) {
-        if (!url) return null;
-        for (const [baseName, totalParts] of Object.entries(SPLIT_FILES)) {
-          if (url.includes(baseName)) return { baseName, totalParts };
-        }
-        return null;
+        return g_packCache[mapName];
       }
 
       const origFetch = window.fetch.bind(window);
@@ -536,67 +636,16 @@
           return new Response('{"ok":true}', { status: 200, statusText: 'OK' });
         }
 
-        const split = getSplitTarget(url);
-        if (split) {
-          try {
-            const assembled = await assembleSplit(split);
-            return new Response(assembled, { status: 200, statusText: 'OK' });
-          } catch(e) {
-            return new Response(new ArrayBuffer(0), { status: 200, statusText: 'OK' });
-          }
+        const mapMatch = /chunks\/([a-z0-9_]+)\.data(?:$|\?)/i.exec(url);
+        if (mapMatch && g_gameFiles) {
+          const buffer = await packForMap(mapMatch[1]);
+          return new Response(buffer, {
+            status: 200,
+            statusText: 'OK',
+            headers: { 'Content-Length': String(buffer.byteLength) }
+          });
         }
         return origFetch(input, init);
-      };
-
-      const OrigXHR = window.XMLHttpRequest;
-      window.XMLHttpRequest = function() {
-        const xhr = new OrigXHR();
-        let targetUrl = '';
-        let isPost = false;
-
-        const origOpen = xhr.open;
-        xhr.open = function(method, url, ...rest) {
-          targetUrl = url;
-          if (method.toUpperCase() === 'POST') isPost = true;
-          return origOpen.call(this, method, url, ...rest);
-        };
-
-        const origSend = xhr.send;
-        xhr.send = function(body) {
-          if (isPost && targetUrl.includes('save_console_log')) {
-            setTimeout(() => {
-              Object.defineProperty(xhr, 'status', { get: () => 200 });
-              Object.defineProperty(xhr, 'statusText', { get: () => 'OK' });
-              Object.defineProperty(xhr, 'readyState', { get: () => 4 });
-              if (typeof xhr.onload === 'function') xhr.onload(new ProgressEvent('load'));
-            }, 0);
-            return;
-          }
-
-          const split = getSplitTarget(targetUrl);
-          if (split) {
-            assembleSplit(split).then(buffer => {
-              Object.defineProperty(xhr, 'status', { get: () => 200 });
-              Object.defineProperty(xhr, 'statusText', { get: () => 'OK' });
-              Object.defineProperty(xhr, 'readyState', { get: () => 4 });
-              Object.defineProperty(xhr, 'response', { get: () => buffer });
-              Object.defineProperty(xhr, 'responseText', { get: () => '' });
-
-              const evt = new ProgressEvent('load', { loaded: buffer.byteLength, total: buffer.byteLength, lengthComputable: true });
-              if (typeof xhr.onprogress === 'function') xhr.onprogress(evt);
-              if (typeof xhr.onreadystatechange === 'function') xhr.onreadystatechange(new Event('readystatechange'));
-              if (typeof xhr.onload === 'function') xhr.onload(evt);
-              else xhr.dispatchEvent(evt);
-              if (typeof xhr.onloadend === 'function') xhr.onloadend(new ProgressEvent('loadend'));
-            }).catch(() => {
-              if (typeof xhr.onerror === 'function') xhr.onerror(new ProgressEvent('error'));
-              xhr.dispatchEvent(new ProgressEvent('error'));
-            });
-            return;
-          }
-          return origSend.call(this, body);
-        };
-        return xhr;
       };
 
       var Module = {
@@ -703,8 +752,9 @@
       });
 
       async function startApp() {
-        if (g_launched) return;
+        if (g_launched || !g_gameFiles) return;
         g_launched = true;
+        btnPick.parentElement.style.display = 'none';
 
         btnStart.style.display = 'none';
         progressBox.style.display = 'block';
@@ -728,9 +778,8 @@
             return {};
           };
 
-          if (SPLIT_FILES['background01.data']) {
-            assembleSplit({ baseName: 'background01.data', totalParts: SPLIT_FILES['background01.data'] }).catch(() => {});
-          }
+          packForMap('bootstrap').catch(() => {});
+          packForMap('background01').catch(() => {});
 
           updateUI('LINKING', 'Executing runtime loader...');
           const script = document.createElement('script');
