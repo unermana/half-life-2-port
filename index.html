@@ -544,7 +544,7 @@
           await files.index(entries, (msg) => logLine('INDEX', msg));
           const manifest = await loadManifest();
 
-          const probe = manifest['d1_trainstation_01'] || [];
+          const probe = (manifest['d1_trainstation_01'] || []).map((e) => (Array.isArray(e) ? e[0] : e));
           const found = probe.filter((p) => files.has(p.slice(1).toLowerCase())).length;
           if (probe.length && found / probe.length < 0.5) {
             throw new Error(`Only ${found}/${probe.length} required files found. Is this a complete, up-to-date install?`);
