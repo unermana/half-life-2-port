@@ -28,16 +28,24 @@
     }
 
     async index(entries, onStatus) {
-      const root = findInstallRoot(entries.map((e) => e.path));
-      if (root === null) throw new InstallNotFoundError(entries.length === 0);
+      const layout = findInstallLayout(entries.map((e) => e.path));
+      if (layout === null) throw new InstallNotFoundError(entries.length === 0);
+      const { gameDir, platformDir } = layout;
+      onStatus?.(
+        `Game folder: /${gameDir || ''} | platform folder: ${platformDir === null ? 'not found' : '/' + platformDir}`,
+      );
 
       for (const entry of entries) {
         const lower = entry.path.toLowerCase();
-        if (!lower.startsWith(root)) continue;
-        const rel = lower.slice(root.length);
-        if (!rel.startsWith('hl2/') && !rel.startsWith('platform/')) continue;
-        this.loose.set(rel, entry.getFile);
+        let rel = null;
+        if (platformDir !== null && lower.startsWith(platformDir)) {
+          rel = 'platform/' + lower.slice(platformDir.length);
+        } else if (lower.startsWith(gameDir)) {
+          rel = 'hl2/' + lower.slice(gameDir.length);
+        }
+        if (rel && !this.loose.has(rel)) this.loose.set(rel, entry.getFile);
       }
+      this.hasPlatform = platformDir !== null;
 
       const dirVpks = [...this.loose.keys()]
         .filter((k) => k.endsWith('_dir.vpk') && k.split('/').length === 2)
@@ -141,20 +149,67 @@
       super(
         empty
           ? 'The selected folder is empty.'
-          : 'Could not find a Half-Life 2 install here. Select the "Half-Life 2" folder that contains the "hl2" and "platform" folders.',
+          : 'Could not find Half-Life 2 content here. Select the "Half-Life 2" folder, or the "hl2" folder itself (VPK files or loose folders like models, materials and sound).',
       );
       this.name = 'InstallNotFoundError';
     }
   }
 
-  function findInstallRoot(paths) {
-    const marker = /^(.*?)hl2\/(gameinfo\.txt|hl2_[a-z0-9_]*_dir\.vpk)$/;
-    let best = null;
-    for (const p of paths) {
-      const m = marker.exec(p.toLowerCase());
-      if (m && (best === null || m[1].length < best.length)) best = m[1];
+  const CONTENT_DIRS = new Set([
+    'expressions', 'materials', 'models', 'maps', 'sound', 'scripts', 'scenes',
+    'resource', 'particles', 'media', 'shaders', 'cfg',
+  ]);
+
+  const shallowest = (a, b) => (a === null || b.length < a.length ? b : a);
+
+  // Locates the game directory (mounted as hl2/) and the platform directory
+  // (mounted as platform/). Accepts retail installs with VPKs, as well as
+  // extracted installs that only contain loose folders like models/ and
+  // materials/, whether the user picked the install root or the hl2 folder.
+  function findInstallLayout(paths) {
+    const lowered = paths.map((p) => p.toLowerCase());
+    const marker = /^(.*\/)?(gameinfo\.txt|hl2_[a-z0-9_]*_dir\.vpk)$/;
+    let gameDir = null;
+    for (const p of lowered) {
+      const m = marker.exec(p);
+      if (m && !(m[1] || '').split('/').includes('platform')) gameDir = shallowest(gameDir, m[1] || '');
     }
-    return best;
+
+    if (gameDir === null) {
+      const contentByParent = new Map();
+      for (const p of lowered) {
+        const segs = p.split('/');
+        for (let i = 0; i < segs.length - 1; i++) {
+          if (segs[i] === 'platform') break;
+          if (!CONTENT_DIRS.has(segs[i])) continue;
+          const parent = segs.slice(0, i).map((s) => s + '/').join('');
+          if (!contentByParent.has(parent)) contentByParent.set(parent, new Set());
+          contentByParent.get(parent).add(segs[i]);
+          break;
+        }
+      }
+      for (const minDirs of [2, 1]) {
+        for (const [parent, dirs] of contentByParent) {
+          if (dirs.size >= minDirs) gameDir = shallowest(gameDir, parent);
+        }
+        if (gameDir !== null) break;
+      }
+    }
+    if (gameDir === null) return null;
+
+    const parentOfGame = gameDir.replace(/[^/]*\/$/, '');
+    let platformDir = null;
+    for (const p of lowered) {
+      const idx = p.indexOf('platform/');
+      if (idx === -1 || (idx > 0 && p[idx - 1] !== '/')) continue;
+      const dir = p.slice(0, idx + 'platform/'.length);
+      if (dir === parentOfGame + 'platform/') {
+        platformDir = dir;
+        break;
+      }
+      platformDir = shallowest(platformDir, dir);
+    }
+    return { gameDir, platformDir };
   }
 
   async function collectFromHandle(rootHandle, onStatus) {
@@ -169,12 +224,24 @@
         }
       }
     }
-    for await (const child of rootHandle.values()) {
-      if (child.kind !== 'directory') continue;
-      const lower = child.name.toLowerCase();
-      if (lower !== 'hl2' && lower !== 'platform') continue;
+    const topLevel = [];
+    for await (const child of rootHandle.values()) topLevel.push(child);
+    const installDirs = topLevel.filter(
+      (c) => c.kind === 'directory' && ['hl2', 'platform'].includes(c.name.toLowerCase()),
+    );
+    const hasGameDir = installDirs.some((c) => c.name.toLowerCase() === 'hl2');
+
+    // Picked the install root: only scan hl2/ and platform/ so episode and
+    // mod folders are skipped. Otherwise the picked folder is the content
+    // itself (for example the hl2 folder, or an extracted dump).
+    const prefix = rootHandle.name + '/';
+    for (const child of hasGameDir ? installDirs : topLevel) {
+      if (child.kind === 'file') {
+        entries.push({ path: prefix + child.name, getFile: () => child.getFile() });
+        continue;
+      }
       onStatus?.(`Scanning ${child.name}/`);
-      await walk(child, child.name + '/');
+      await walk(child, prefix + child.name + '/');
     }
     return entries;
   }
