@@ -540,14 +540,19 @@
         try {
           logLine('SCAN', 'Reading folder...');
           const entries = await collectEntries();
-          const files = new HL2GameFiles.GameFiles();
-          await files.index(entries, (msg) => logLine('INDEX', msg));
           const manifest = await loadManifest();
-
           const probe = (manifest['d1_trainstation_01'] || []).map((e) => (Array.isArray(e) ? e[0] : e));
-          const found = probe.filter((p) => files.has(p.slice(1).toLowerCase())).length;
+          const files = new HL2GameFiles.GameFiles();
+          await files.index(entries, (msg) => logLine('INDEX', msg), probe);
+
+          const missingProbe = probe.filter((p) => !files.has(p.slice(1).toLowerCase()));
+          const found = probe.length - missingProbe.length;
           if (probe.length && found / probe.length < 0.5) {
-            throw new Error(`Only ${found}/${probe.length} required files found. Is this a complete, up-to-date install?`);
+            console.warn('[hl2-byo] game folder:', files.gameDir, 'missing sample:', missingProbe.slice(0, 20));
+            throw new Error(
+              `Only ${found}/${probe.length} required files found in /${files.gameDir || ''}. ` +
+                `First missing: ${missingProbe[0]}. Is this a complete, up-to-date install?`,
+            );
           }
 
           g_gameFiles = files;

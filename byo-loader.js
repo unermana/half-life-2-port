@@ -27,10 +27,11 @@
       return this.loose.size;
     }
 
-    async index(entries, onStatus) {
-      const layout = findInstallLayout(entries.map((e) => e.path));
+    async index(entries, onStatus, probePaths) {
+      const layout = findInstallLayout(entries.map((e) => e.path), probePaths);
       if (layout === null) throw new InstallNotFoundError(entries.length === 0);
       const { gameDir, platformDir } = layout;
+      this.gameDir = gameDir;
       onStatus?.(
         `Game folder: /${gameDir || ''} | platform folder: ${platformDir === null ? 'not found' : '/' + platformDir}`,
       );
@@ -166,36 +167,53 @@
   // (mounted as platform/). Accepts retail installs with VPKs, as well as
   // extracted installs that only contain loose folders like models/ and
   // materials/, whether the user picked the install root or the hl2 folder.
-  function findInstallLayout(paths) {
+  // Sibling game folders (cstrike, episodic, ep2, lostcoast, hl2_complete...)
+  // also have gameinfo.txt and content folders, so every candidate is scored
+  // by how many of the map's required files it holds as loose files.
+  function findInstallLayout(paths, probePaths = []) {
     const lowered = paths.map((p) => p.toLowerCase());
+    const pathSet = new Set(lowered);
     const marker = /^(.*\/)?(gameinfo\.txt|hl2_[a-z0-9_]*_dir\.vpk)$/;
-    let gameDir = null;
+    const candidates = new Map();
+    const addCandidate = (dir, field) => {
+      if (dir.split('/').includes('platform')) return;
+      const c = candidates.get(dir) || { dir, marker: false, contentDirs: new Set() };
+      if (field === true) c.marker = true;
+      else c.contentDirs.add(field);
+      candidates.set(dir, c);
+    };
+
     for (const p of lowered) {
       const m = marker.exec(p);
-      if (m && !(m[1] || '').split('/').includes('platform')) gameDir = shallowest(gameDir, m[1] || '');
-    }
-
-    if (gameDir === null) {
-      const contentByParent = new Map();
-      for (const p of lowered) {
-        const segs = p.split('/');
-        for (let i = 0; i < segs.length - 1; i++) {
-          if (segs[i] === 'platform') break;
-          if (!CONTENT_DIRS.has(segs[i])) continue;
-          const parent = segs.slice(0, i).map((s) => s + '/').join('');
-          if (!contentByParent.has(parent)) contentByParent.set(parent, new Set());
-          contentByParent.get(parent).add(segs[i]);
+      if (m) addCandidate(m[1] || '', true);
+      const segs = p.split('/');
+      for (let i = 0; i < segs.length - 1; i++) {
+        if (CONTENT_DIRS.has(segs[i])) {
+          addCandidate(segs.slice(0, i).map((s) => s + '/').join(''), segs[i]);
           break;
         }
       }
-      for (const minDirs of [2, 1]) {
-        for (const [parent, dirs] of contentByParent) {
-          if (dirs.size >= minDirs) gameDir = shallowest(gameDir, parent);
-        }
-        if (gameDir !== null) break;
-      }
     }
-    if (gameDir === null) return null;
+    if (candidates.size === 0) return null;
+
+    const probeRel = probePaths.map((p) => p.toLowerCase().replace(/^\/?hl2\//, ''));
+    const baseName = (dir) => dir.replace(/\/$/, '').split('/').pop();
+    const scored = [...candidates.values()]
+      .filter((c) => c.marker || c.contentDirs.size > 0)
+      .map((c) => ({
+        ...c,
+        score: probeRel.reduce((n, rel) => n + (pathSet.has(c.dir + rel) ? 1 : 0), 0),
+        isHl2: baseName(c.dir) === 'hl2',
+      }));
+    scored.sort(
+      (a, b) =>
+        b.score - a.score ||
+        Number(b.isHl2) - Number(a.isHl2) ||
+        Number(b.marker) - Number(a.marker) ||
+        b.contentDirs.size - a.contentDirs.size ||
+        a.dir.length - b.dir.length,
+    );
+    const gameDir = scored[0].dir;
 
     const parentOfGame = gameDir.replace(/[^/]*\/$/, '');
     let platformDir = null;
